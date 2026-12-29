@@ -1,0 +1,231 @@
+name: Build Madyo Makmur APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '**.html'
+      - '**.zip'
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Ambil file proyek
+        uses: actions/checkout@v4
+
+      - name: Buat proyek Android
+        run: |
+          WEB=.
+          if [ ! -f index.html ]; then
+            ZIP_FILE=$(find . -maxdepth 1 -type f -iname '*.zip' | head -n 1)
+            [ -n "$ZIP_FILE" ] || { echo "index.html atau ZIP tidak ditemukan."; exit 1; }
+            unzip -q "$ZIP_FILE" -d web
+            WEB=$(dirname "$(find web -name index.html | head -n 1)")
+          fi
+          APP=android/app/src/main
+          mkdir -p $APP/assets $APP/java/com/madyomakmur/kasir $APP/res/drawable
+          cp "$WEB"/index.html "$WEB"/*.png $APP/assets/
+          cp "$WEB"/icon-512.png $APP/res/drawable/ikon.png
+
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          include ':app'
+          EOF
+
+          echo "android.useAndroidX=true" > android/gradle.properties
+
+          cat > android/app/build.gradle <<EOF
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.madyomakmur.kasir'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.madyomakmur.kasir'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode ${GITHUB_RUN_NUMBER}
+                  versionName '1.${GITHUB_RUN_NUMBER}'
+              }
+              signingConfigs {
+                  debug { storeFile file('../../kunci-apk.keystore') }
+              }
+          }
+          dependencies { implementation 'androidx.webkit:webkit:1.11.0' }
+          EOF
+
+          cat > $APP/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:label="Madyo Makmur" android:icon="@drawable/ikon"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $APP/java/com/madyomakmur/kasir/MainActivity.java <<'EOF'
+          package com.madyomakmur.kasir;
+
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.print.PrintManager;
+          import android.provider.MediaStore;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import androidx.webkit.WebViewAssetLoader;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private ValueCallback<Uri[]> pilihFile;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  web = new WebView(this);
+                  setContentView(web);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.addJavascriptInterface(this, "AndroidApp");
+
+                  final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                      .addPathHandler("/", new WebViewAssetLoader.AssetsPathHandler(this))
+                      .build();
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          return loader.shouldInterceptRequest(r.getUrl());
+                      }
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          if ("appassets.androidplatform.net".equals(r.getUrl().getHost())) return false;
+                          try {
+                              startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl()));
+                          } catch (Exception e) {
+                              pesan("Tidak ada aplikasi untuk membuka tautan");
+                          }
+                          return true;
+                      }
+                      @Override
+                      public void onPageFinished(WebView v, String url) {
+                          v.evaluateJavascript(
+                              "window.print=function(){AndroidApp.cetak()};"
+                              + "var klik=HTMLAnchorElement.prototype.click;"
+                              + "HTMLAnchorElement.prototype.click=function(){"
+                              + "var a=this;if(a.download&&a.href.indexOf('blob:')===0){"
+                              + "fetch(a.href).then(function(r){return r.text()})"
+                              + ".then(function(t){AndroidApp.simpan(a.download,t)})}"
+                              + "else{klik.call(a)}};", null);
+                      }
+                  });
+
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (pilihFile != null) pilihFile.onReceiveValue(null);
+                          pilihFile = cb;
+                          try {
+                              startActivityForResult(p.createIntent(), 1);
+                          } catch (Exception e) {
+                              pilihFile = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+
+                  web.loadUrl("https://appassets.androidplatform.net/index.html");
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 1 && pilihFile != null) {
+                      pilihFile.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+                      pilihFile = null;
+                  }
+              }
+
+              private void pesan(String s) {
+                  runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show());
+              }
+
+              @JavascriptInterface
+              public void cetak() {
+                  runOnUiThread(() -> ((PrintManager) getSystemService(PRINT_SERVICE))
+                      .print("Struk", web.createPrintDocumentAdapter("Struk"), null));
+              }
+
+              @JavascriptInterface
+              public void simpan(String nama, String isi) {
+                  try {
+                      ContentValues v = new ContentValues();
+                      v.put(MediaStore.Downloads.DISPLAY_NAME, nama);
+                      v.put(MediaStore.Downloads.MIME_TYPE, "text/csv");
+                      v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                      Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                      try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                          out.write(isi.getBytes("UTF-8"));
+                      }
+                      pesan("Tersimpan di folder Download");
+                  } catch (Exception e) {
+                      pesan("Gagal menyimpan file");
+                  }
+              }
+          }
+          EOF
+
+      - name: Siapkan Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Siapkan Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Siapkan kunci APK (dibuat sekali saja)
+        run: |
+          if [ ! -f kunci-apk.keystore ]; then
+            keytool -genkeypair -keystore kunci-apk.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Madyo Makmur"
+            git config user.name github-actions
+            git config user.email github-actions@github.com
+            git add kunci-apk.keystore
+            git commit -m "Simpan kunci APK"
+            git push
+          fi
+
+      - name: Bangun APK
+        run: gradle -p android assembleDebug
+
+      - name: Simpan APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MadyoMakmur-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
